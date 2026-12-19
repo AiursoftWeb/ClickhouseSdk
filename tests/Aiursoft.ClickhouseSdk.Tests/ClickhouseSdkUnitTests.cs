@@ -81,9 +81,17 @@ public class ClickhouseSdkUnitTests
 
                 try
                 {
-                    using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                    Stream inputStream = ctx.Request.InputStream;
+                    if (string.Equals(ctx.Request.Headers["Content-Encoding"], "gzip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        inputStream = new System.IO.Compression.GZipStream(inputStream, System.IO.Compression.CompressionMode.Decompress);
+                    }
+
+                    using var reader = new StreamReader(inputStream, Encoding.UTF8);
                     var body = await reader.ReadToEndAsync();
-                    var query = ctx.Request.QueryString["query"] ?? body;
+                    var query = ctx.Request.QueryString["query"] is { Length: > 0 } qs
+                        ? (body.Length > 0 ? $"{qs}\n{body}" : qs)
+                        : body;
                     lock (Queries)
                     {
                         Queries.Add(query);
@@ -426,5 +434,187 @@ public class ClickhouseSdkUnitTests
     private sealed class MonitorBackedDbContext(IOptionsMonitor<ClickhouseOptions> monitor) : ClickhouseDbContext(monitor)
     {
         public override Task SaveChangesAsync() => Task.CompletedTask;
+    }
+
+    private static byte[] BuildLogEntrySchemaHeader()
+    {
+        using var ms = new MemoryStream();
+        void WriteStr(string s)
+        {
+            var b = Encoding.UTF8.GetBytes(s);
+            ms.WriteByte((byte)b.Length);
+            ms.Write(b);
+        }
+
+        (string Name, string Type)[] cols =
+        [
+            ("EventTime", "DateTime"),
+            ("LogLevel", "Int32"),
+            ("Category", "String"),
+            ("Message", "String"),
+            ("Exception", "String")
+        ];
+        ms.WriteByte((byte)cols.Length);
+        foreach (var (name, _) in cols) WriteStr(name);
+        foreach (var (_, type) in cols) WriteStr(type);
+        return ms.ToArray();
+    }
+
+    [TestMethod]
+    public void ClickhouseLoggerProviderDisposeDoesNotThrowWhenClickhouseIsUnreachable()
+    {
+        // Pick an unused loopback port so ClickHouse connection fails immediately.
+        using var tcp = new TcpListener(IPAddress.Loopback, 0);
+        tcp.Start();
+        var closedPort = ((IPEndPoint)tcp.LocalEndpoint).Port;
+        tcp.Stop();
+
+        var monitor = new StaticOptionsMonitor<ClickhouseLoggingOptions>(new ClickhouseLoggingOptions
+        {
+            Enabled = true,
+            ConnectionString = $"Host=127.0.0.1;Port={closedPort};Database=default;Username=default;Password=;Compression=false",
+            TableName = "AppLogs"
+        });
+        var db = new LoggingDbContext(monitor);
+        var provider = new ClickhouseLoggerProvider.ClickhouseLoggerProvider(db);
+        var logger = provider.CreateLogger("Startup");
+        logger.LogCritical(new InvalidOperationException("migration failed"), "Update database failed");
+
+        // Dispose must not throw or mask an original exception when ClickHouse is unreachable.
+        provider.Dispose();
+        // Second Dispose must be a safe no-op.
+        provider.Dispose();
+    }
+
+    [TestMethod]
+    public async Task ClickhouseLoggerProviderFlushesLoggedExceptionOnUnhandledExceptionWithoutDuplicating()
+    {
+        var receivedInserts = new List<string>();
+        await using var server = new FakeClickhouseServer(query =>
+        {
+            if (query.Contains("version()", StringComparison.OrdinalIgnoreCase))
+            {
+                return (HttpStatusCode.OK, Encoding.UTF8.GetBytes("24.8.1.1\tUTC\n"));
+            }
+
+            if (query.Contains("WHERE 1=0", StringComparison.OrdinalIgnoreCase))
+            {
+                return (HttpStatusCode.OK, BuildLogEntrySchemaHeader());
+            }
+
+            if (query.Contains("INSERT INTO", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (receivedInserts)
+                {
+                    receivedInserts.Add(query);
+                }
+            }
+
+            return (HttpStatusCode.OK, []);
+        });
+
+        var monitor = new StaticOptionsMonitor<ClickhouseLoggingOptions>(new ClickhouseLoggingOptions
+        {
+            Enabled = true,
+            ConnectionString = $"Host=127.0.0.1;Port={server.Port};Database=default;Username=default;Password=;Compression=false",
+            TableName = "AppLogs"
+        });
+        var db = new LoggingDbContext(monitor);
+        using var provider = new ClickhouseLoggerProvider.ClickhouseLoggerProvider(db);
+        var logger = provider.CreateLogger("DbTools");
+
+        var ex = new InvalidOperationException("Duplicate column name 'CommerceOrderId'");
+        logger.LogCritical(ex, "Update database with context TemplateDbContext failed");
+
+        // Trigger unhandled exception flush for the same exception instance.
+        provider.HandleUnhandledException(ex, isTerminating: true);
+
+        Assert.HasCount(1, receivedInserts);
+        Assert.Contains("Update database with context TemplateDbContext failed", receivedInserts[0]);
+        Assert.Contains("Duplicate column name 'CommerceOrderId'", receivedInserts[0]);
+        Assert.DoesNotContain("AppDomain.UnhandledException", receivedInserts[0]);
+    }
+
+    [TestMethod]
+    public async Task ClickhouseLoggerProviderRecordsAndFlushesUnloggedExceptionOnUnhandledException()
+    {
+        var receivedInserts = new List<string>();
+        await using var server = new FakeClickhouseServer(query =>
+        {
+            if (query.Contains("version()", StringComparison.OrdinalIgnoreCase))
+            {
+                return (HttpStatusCode.OK, Encoding.UTF8.GetBytes("24.8.1.1\tUTC\n"));
+            }
+
+            if (query.Contains("WHERE 1=0", StringComparison.OrdinalIgnoreCase))
+            {
+                return (HttpStatusCode.OK, BuildLogEntrySchemaHeader());
+            }
+
+            if (query.Contains("INSERT INTO", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (receivedInserts)
+                {
+                    receivedInserts.Add(query);
+                }
+            }
+
+            return (HttpStatusCode.OK, []);
+        });
+
+        var monitor = new StaticOptionsMonitor<ClickhouseLoggingOptions>(new ClickhouseLoggingOptions
+        {
+            Enabled = true,
+            ConnectionString = $"Host=127.0.0.1;Port={server.Port};Database=default;Username=default;Password=;Compression=false",
+            TableName = "AppLogs"
+        });
+        var db = new LoggingDbContext(monitor);
+        using var provider = new ClickhouseLoggerProvider.ClickhouseLoggerProvider(db);
+
+        // Exception thrown without any prior ILogger call (e.g., SeedAsync crash).
+        var ex = new InvalidOperationException("SeedAsync failed unexpectedly");
+        provider.HandleUnhandledException(ex, isTerminating: true);
+
+        Assert.HasCount(1, receivedInserts);
+        Assert.Contains("AppDomain.UnhandledException", receivedInserts[0]);
+        Assert.Contains("SeedAsync failed unexpectedly", receivedInserts[0]);
+    }
+
+    [TestMethod]
+    public async Task ClickhouseLoggerProviderIgnoresUnhandledExceptionAfterDispose()
+    {
+        var insertCount = 0;
+        await using var server = new FakeClickhouseServer(query =>
+        {
+            if (query.Contains("version()", StringComparison.OrdinalIgnoreCase))
+            {
+                return (HttpStatusCode.OK, Encoding.UTF8.GetBytes("24.8.1.1\tUTC\n"));
+            }
+
+            if (query.Contains("WHERE 1=0", StringComparison.OrdinalIgnoreCase))
+            {
+                return (HttpStatusCode.OK, BuildLogEntrySchemaHeader());
+            }
+
+            if (query.Contains("INSERT INTO", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref insertCount);
+            }
+
+            return (HttpStatusCode.OK, []);
+        });
+
+        var monitor = new StaticOptionsMonitor<ClickhouseLoggingOptions>(new ClickhouseLoggingOptions
+        {
+            Enabled = true,
+            ConnectionString = $"Host=127.0.0.1;Port={server.Port};Database=default;Username=default;Password=;Compression=false",
+            TableName = "AppLogs"
+        });
+        var db = new LoggingDbContext(monitor);
+        var provider = new ClickhouseLoggerProvider.ClickhouseLoggerProvider(db);
+        provider.Dispose();
+
+        provider.HandleUnhandledException(new InvalidOperationException("after dispose"), isTerminating: true);
+        Assert.AreEqual(0, insertCount);
     }
 }
